@@ -38,6 +38,8 @@ Environment variables:
     existing rate may add to the gateway wasm config (default: 8192)
 """
 
+import base64
+import gzip
 import json
 import logging
 import os
@@ -280,20 +282,69 @@ def _wasm_config_kind(name, namespace):
     return None
 
 
+def _rendered_wasm_text(obj):
+    """Wasm config text, after undoing an RHCL 1.5 gzip+base64 envelope.
+
+    Kuadrant 1.5 stores {"encoding":"gzip+base64","data":"..."} as a string
+    on the EnvoyFilter. Subscription keys are only present after decode.
+    Older Kuadrant writes the predicates in the object itself.
+    """
+    rendered = []
+
+    def consider(node):
+        envelope = None
+        if isinstance(node, dict) and node.get("encoding") == "gzip+base64":
+            envelope = node
+        elif isinstance(node, str) and "gzip+base64" in node:
+            try:
+                parsed = json.loads(node)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("encoding") == "gzip+base64":
+                envelope = parsed
+        if envelope is None:
+            return
+        data = envelope.get("data")
+        if not isinstance(data, str):
+            return
+        raw = gzip.decompress(base64.b64decode(data))
+        limit = envelope.get("maxDecompressedBytes")
+        if isinstance(limit, int) and len(raw) > limit:
+            return
+        rendered.append(raw.decode("utf-8", errors="replace"))
+
+    def walk(node):
+        if isinstance(node, dict):
+            consider(node)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+        elif isinstance(node, str):
+            consider(node)
+
+    walk(obj)
+    if rendered:
+        return "\n".join(rendered)
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True)
+
+
 def _wait_for_wasm_config(kind, name, namespace, keys, after_rv=None, timeout=WASM_SYNC_TIMEOUT):
     """Wait for a write of the wasm config newer than after_rv that renders every
-    subscription key in keys. Returns (resourceVersion, compact JSON size).
+    subscription key in keys. Returns (resourceVersion, rendered config size).
 
     Kuadrant renders TRLP predicates verbatim into each action, so the keys
     showing up means the object reflects the TRLP that added them, not an
-    intermediate write.
+    intermediate write. The size is the rendered config: decompressed when
+    RHCL 1.5 gzipped the envelope, otherwise the compact object JSON.
     """
     deadline = time.time() + timeout
     rv, missing = None, sorted(keys)
     while time.time() < deadline:
         obj = _get_cr(kind, name, namespace)
         assert obj is not None, f"{kind} {namespace}/{name} disappeared while measuring its size"
-        text = json.dumps(obj, separators=(",", ":"), sort_keys=True)
+        text = _rendered_wasm_text(obj)
         rv = obj["metadata"]["resourceVersion"]
         missing = sorted(k for k in keys if k not in text)
         if not missing and rv != after_rv:

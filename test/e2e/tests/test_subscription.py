@@ -89,6 +89,7 @@ from test_helper import (
     _revoke_api_key,
     _sa_to_user,
     _snapshot_cr,
+    _wait_for_cr_absent,
     _wait_for_gateway_auth_enforced,
     _wait_for_maas_auth_policy_phase,
     _wait_for_maas_subscription_phase,

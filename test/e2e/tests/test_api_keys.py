@@ -16,8 +16,8 @@ Environment Variables:
 - GATEWAY_HOST: Gateway hostname (e.g., maas.apps.cluster.example.com)
 - TOKEN: OpenShift token for regular user API management (or uses `oc whoami -t`)
 - ADMIN_OC_TOKEN: Admin token for admin-specific tests (optional, tests skip if not set)
-- MODEL_NAME: Override model name for inference tests (optional)
-- INFERENCE_MODEL_NAME: Model name for inference request body (optional)
+- MODEL_NAME: When set, conftest uses this catalog id instead of the first model (optional)
+- INFERENCE_MODEL_NAME: Inference request body model id (optional; default is the catalog id)
 - E2E_SIMULATOR_SUBSCRIPTION: Bound on the session ``api_key`` fixture at mint (default: simulator-subscription)
 
 Admin Tests:
@@ -42,7 +42,6 @@ import requests
 from conftest import TLS_VERIFY
 from test_helper import (
     AUTH_CACHE_TIMEOUT,
-    MODEL_NAME,
     MODEL_NAMESPACE,
     MODEL_REF,
     SIMULATOR_SUBSCRIPTION,
@@ -95,9 +94,14 @@ def model_completions_url(model_v1: str) -> str:
 
 
 @pytest.fixture
-def inference_model_name() -> str:
-    """Model name for inference requests. Override with INFERENCE_MODEL_NAME env var."""
-    return os.environ.get("INFERENCE_MODEL_NAME", MODEL_NAME)
+def inference_model_name(model_id: str) -> str:
+    """Model id sent in the inference body. Override with INFERENCE_MODEL_NAME.
+
+    model_completions_url follows the catalog entry. On the gateway-root /v1
+    route that entry's id is publishers/<ns>/models/<name>, and the short
+    MODEL_NAME is not a routed model.
+    """
+    return os.environ.get("INFERENCE_MODEL_NAME", model_id)
 
 
 def _poll_until_rejected(completions_url: str, key: str, model: str, max_wait: int) -> requests.Response:
