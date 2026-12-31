@@ -177,11 +177,11 @@ func previousVersion(files source.Driver, version int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if version == int(first) { //nolint:gosec // G115: migration numbers are small
+	if version == int(first) {
 		return database.NilVersion, nil
 	}
-	previous, err := files.Prev(uint(version)) //nolint:gosec // G115: migration numbers are small
-	return int(previous), err                  //nolint:gosec // G115: migration numbers are small
+	previous, err := files.Prev(uint(version))
+	return int(previous), err
 }
 
 // configureConnectionPool sets optimal connection pool settings.
