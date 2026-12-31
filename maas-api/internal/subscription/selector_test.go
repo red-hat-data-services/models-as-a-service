@@ -1293,3 +1293,136 @@ func TestSelector_ResolvedModelFromAlias(t *testing.T) {
 		})
 	}
 }
+
+// RHAI-135613: two MaaSModelRefs in the same namespace (per-tenant refs for
+// one shared model served by one LLMInferenceService) resolve to the same
+// status.resolvedModelAlias and share a single HTTPRoute. resolveModelAlias
+// must not rewrite the requested alias to an arbitrary carrier: the raw name
+// is matched against the caller's own subscription, so a default-tenant key
+// whose subscription already includes the model keeps authorizing regardless
+// of informer ordering, while a caller whose subscription does not include
+// the model is still denied.
+func TestSelect_SharedAliasPerTenantModelRefs(t *testing.T) {
+	log := logger.New(false)
+
+	alias := "publishers/llm/models/gemma-31b-fp8"
+	const defaultRefIdentity = "llm/gemma-default-tenant"
+	const partnerRefIdentity = "llm/gemma-partner-tenant"
+	aliasedRef := func(name string) *unstructured.Unstructured {
+		ref := createMaaSModelRef(name, "llm", "LLMInferenceService")
+		if err := unstructured.SetNestedField(ref.Object, alias, "status", "resolvedModelAlias"); err != nil {
+			t.Fatalf("SetNestedField: %v", err)
+		}
+		return ref
+	}
+	defaultTenantRef := aliasedRef("gemma-default-tenant")
+	partnerTenantRef := aliasedRef("gemma-partner-tenant")
+
+	defaultSub := createSubscriptionWithModelRefs("default-sub", []string{"default-tenant"}, []map[string]any{
+		{"name": "gemma-default-tenant", "namespace": "llm"},
+	})
+	partnerSub := createSubscriptionWithModelRefs("partner-sub", []string{"partner-tenant"}, []map[string]any{
+		{"name": "gemma-partner-tenant", "namespace": "llm"},
+	})
+	unsubscribedSub := createSubscriptionWithModelRefs("unsubscribed-sub", []string{"unsubscribed-tenant"}, []map[string]any{
+		{"name": "some-other-model", "namespace": "llm"},
+	})
+
+	for _, tc := range []struct {
+		name  string
+		items []*unstructured.Unstructured
+	}{
+		{"default-tenant ref listed first", []*unstructured.Unstructured{defaultTenantRef, partnerTenantRef}},
+		{"partner-tenant ref listed first", []*unstructured.Unstructured{partnerTenantRef, defaultTenantRef}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selector := subscription.NewSelector(
+				log,
+				&fakeLister{subscriptions: []*unstructured.Unstructured{defaultSub, partnerSub, unsubscribedSub}},
+				&fakeModelLister{items: tc.items},
+				nil,
+			)
+
+			t.Run("default tenant auto selection authorizes the shared alias", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				result, err := selector.Select([]string{"default-tenant"}, "", "", alias)
+				if err != nil {
+					t.Fatalf("Select: %v", err)
+				}
+				if result.Name != "default-sub" {
+					t.Errorf("Name = %q, want %q", result.Name, "default-sub")
+				}
+				// The raw alias is matched against the caller's own
+				// subscription, and the response's ResolvedModel is the
+				// matched ref's identity: selected_subscription_key is built
+				// from it and must match the model TRLP's when predicate
+				// (keyed on the modelref), not the shared alias.
+				if result.ResolvedModel != defaultRefIdentity {
+					t.Errorf("ResolvedModel = %q, want the caller's matched ref %q", result.ResolvedModel, defaultRefIdentity)
+				}
+			})
+
+			t.Run("default tenant explicit selection authorizes the shared alias", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				result, err := selector.Select([]string{"default-tenant"}, "", "default-sub", alias)
+				if err != nil {
+					t.Fatalf("Select: %v", err)
+				}
+				if result.Name != "default-sub" {
+					t.Errorf("Name = %q, want %q", result.Name, "default-sub")
+				}
+				if result.ResolvedModel != defaultRefIdentity {
+					t.Errorf("ResolvedModel = %q, want the caller's matched ref %q", result.ResolvedModel, defaultRefIdentity)
+				}
+			})
+
+			t.Run("caller without the model in its subscription is denied", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				_, err := selector.Select([]string{"unsubscribed-tenant"}, "", "unsubscribed-sub", alias)
+				var notInSub *subscription.ModelNotInSubscriptionError
+				if !errors.As(err, &notInSub) {
+					t.Fatalf("expected ModelNotInSubscriptionError, got %T: %v", err, err)
+				}
+			})
+
+			t.Run("partner tenant auto selection authorizes the shared alias", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				result, err := selector.Select([]string{"partner-tenant"}, "", "", alias)
+				if err != nil {
+					t.Fatalf("Select: %v", err)
+				}
+				if result.Name != "partner-sub" {
+					t.Errorf("Name = %q, want %q", result.Name, "partner-sub")
+				}
+				if result.ResolvedModel != partnerRefIdentity {
+					t.Errorf("ResolvedModel = %q, want the caller's matched ref %q", result.ResolvedModel, partnerRefIdentity)
+				}
+			})
+
+			t.Run("partner tenant explicit selection authorizes the shared alias", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				result, err := selector.Select([]string{"partner-tenant"}, "", "partner-sub", alias)
+				if err != nil {
+					t.Fatalf("Select: %v", err)
+				}
+				if result.Name != "partner-sub" {
+					t.Errorf("Name = %q, want %q", result.Name, "partner-sub")
+				}
+				if result.ResolvedModel != partnerRefIdentity {
+					t.Errorf("ResolvedModel = %q, want the caller's matched ref %q", result.ResolvedModel, partnerRefIdentity)
+				}
+			})
+
+			t.Run("canonical carrier identity still resolves exactly", func(t *testing.T) {
+				//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+				result, err := selector.Select([]string{"default-tenant"}, "", "", defaultRefIdentity)
+				if err != nil {
+					t.Fatalf("Select: %v", err)
+				}
+				if result.ResolvedModel != defaultRefIdentity {
+					t.Errorf("ResolvedModel = %q, want %q", result.ResolvedModel, defaultRefIdentity)
+				}
+			})
+		})
+	}
+}

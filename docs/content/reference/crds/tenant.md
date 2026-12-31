@@ -37,6 +37,7 @@ See [AITenant CRD](ai-tenant.md) for creating additional tenants.
 | telemetry | TenantTelemetryConfig | No | Telemetry and metrics collection configuration |
 | maasApi | MaasAPIConfig | No | Replica count and resource configuration for the maas-api Deployment |
 | payloadProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-processing Deployment |
+| payloadPreProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-pre-processing Deployment |
 
 ---
 
@@ -76,7 +77,7 @@ spec:
 |-------|------|----------|---------|-------------|
 | replicas | int32 | No | 1 | Sets the Deployment `spec.replicas`. When `autoscaling` is also configured, this value becomes the HPA `minReplicas` floor instead. Valid range: 1–100. |
 | autoscaling | PayloadProcessingAutoscaling | No | - | Presence of this section enables HPA-based autoscaling for payload-processing pods. |
-| resources | [ResourceRequirements](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#resources) | No | requests: 128Mi/100m, limits: 512Mi/1 | Overrides the resource requests and limits for the payload-processing container. When set, replaces the entire resource block (full replacement, not merge). Resource claims are not supported. |
+| resources | [ResourceRequirements](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#resources) | No | requests: 128Mi/100m, limits: 1Gi/1 | Overrides the resource requests and limits for the payload-processing container. When set, replaces the entire resource block (full replacement, not merge). Resource claims are not supported. |
 
 ### PayloadProcessingAutoscaling
 
@@ -111,6 +112,37 @@ spec:
       limits:
         memory: "2Gi"
         cpu: "2"
+```
+
+---
+
+## PayloadPreProcessingConfig
+
+`spec.payloadPreProcessing` controls replica count, autoscaling, and resource limits for the tenant's payload-pre-processing Deployment. It uses the same shape as [`PayloadProcessingConfig`](#payloadprocessingconfig).
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| replicas | int32 | No | 1 | Sets the Deployment `spec.replicas`. When `autoscaling` is also configured, this value becomes the HPA `minReplicas` floor instead. Valid range: 1–100. |
+| autoscaling | PayloadProcessingAutoscaling | No | - | Presence of this section enables HPA-based autoscaling for payload-pre-processing pods. |
+| resources | [ResourceRequirements](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#resources) | No | requests: 64Mi/50m, limits: 1Gi/500m | Overrides the resource requests and limits for the payload-pre-processing container. When set, replaces the entire resource block (full replacement, not merge). Resource claims are not supported. |
+
+Autoscaling behavior, request requirements when HPA is enabled, and full-replacement resource semantics match `spec.payloadProcessing`.
+
+```yaml
+spec:
+  payloadPreProcessing:
+    replicas: 2
+    autoscaling:
+      maxReplicas: 10
+      targetCPUUtilization: 70
+      targetMemoryUtilization: 80
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "200m"
+      limits:
+        memory: "1Gi"
+        cpu: "1"
 ```
 
 ---
@@ -152,7 +184,19 @@ spec:
 | Field | Type | Description |
 |-------|------|-------------|
 | phase | string | High-level lifecycle phase. One of: `Pending`, `Active`, `Degraded`, `Failed` |
-| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `Degraded` |
+| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `Degraded`, `IPPResponseModesApplied` |
+
+### IPPResponseModesApplied
+
+Reports the `ext_proc.ipp` response modes in the tenant's `payload-processing` EnvoyFilter (see [IPP response translation](../../install/external-model-setup.md#ipp-response-translation-opt-in)). It is set only while maas-controller applies that EnvoyFilter; when another controller owns it, the condition is absent. `Ready`, `Degraded` and the phase ignore it.
+
+| Status | Reason | Meaning |
+|--------|--------|---------|
+| `True` | `ResponseProcessingOff` | `ext_proc.ipp` is off the response path (`SKIP`/`NONE`/`SKIP`): no profile in the plugins ConfigMap has a response plugin |
+| `True` | `ResponseProcessingOn` | `ext_proc.ipp` processes responses; the message says why |
+| `False` | `EnvoyFilterUnmanaged` | The EnvoyFilter has `opendatahub.io/managed=false`, so the controller applies neither its response modes nor filter order changes; the message has the command that removes the annotation |
+
+A change of status or reason also records an event on the `MaasTenantConfig`. The condition keeps its last value while the platform reconcile doesn't get that far: management state `Unmanaged` or `Removed`, a failing gateway auth policy, or a controller version that doesn't set it (after a downgrade).
 
 ### Print Columns
 
@@ -176,6 +220,7 @@ Optional metadata annotations that control per-tenant horizontal scaling.
 |------------|---------|-------------|-------------|
 | `maas.opendatahub.io/maas-api-replicas` | 1 | 1–100 | Overrides the maas-api Deployment replica count. When `spec.maasApi.replicas` is also set, the spec value takes precedence. |
 | `maas.opendatahub.io/payload-processing-replicas` | 1 | 1–100 | **Deprecated:** use `spec.payloadProcessing.replicas` instead. Still supported during the migration window but will be removed in a future release. |
+| `maas.opendatahub.io/payload-pre-processing-replicas` | 1 | 1–100 | **Deprecated:** use `spec.payloadPreProcessing.replicas` instead. Still supported during the migration window but will be removed in a future release. |
 
 When set, the controller patches the corresponding Deployment's `spec.replicas` during reconciliation. Invalid values (non-numeric, zero, negative, or exceeding 100) produce a `Degraded` status condition with a remediation message; the default replica count is preserved.
 
@@ -212,6 +257,12 @@ spec:
       maxReplicas: 15               # maximum replicas (ceiling)
       targetCPUUtilization: 60      # scale up when avg CPU > 60%
       targetMemoryUtilization: 75   # scale up when avg memory > 75%
+  payloadPreProcessing:
+    replicas: 2
+    autoscaling:
+      maxReplicas: 10
+      targetCPUUtilization: 70
+      targetMemoryUtilization: 80
   apiKeys:
     maxExpirationDays: 90
 ```

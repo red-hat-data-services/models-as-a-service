@@ -29,6 +29,10 @@ type RunResult struct {
 	// Warnings contains non-fatal issues discovered during reconciliation
 	// (e.g. invalid replica-count annotations) that should be surfaced as status conditions.
 	Warnings []string
+	// IPPEnvoyFilter is the tenant's payload-processing EnvoyFilter as the apply left it. Only
+	// results returned after ApplyRendered carry it; nil leaves the IPPResponseModesApplied
+	// condition as it is.
+	IPPEnvoyFilter *IPPEnvoyFilterState
 }
 
 // CheckDependencies verifies required CRDs (AuthConfig) are registered on the cluster.
@@ -86,6 +90,13 @@ func RunPlatform(
 		return nil, fmt.Errorf("kustomize: %w", err)
 	}
 
+	off, reason, err := resolveIPPResponseOff(ctx, c, rendered, params, configUID(mcfg))
+	if err != nil {
+		return nil, fmt.Errorf("resolve ipp response processing: %w", err)
+	}
+	params.IPPResponseOff = off
+	log.V(1).Info("Resolved ipp response processing", "off", off, "reason", reason)
+
 	resources, err := PostRender(ctx, log, tenant, rendered, params)
 	if err != nil {
 		return nil, fmt.Errorf("post-render: %w", err)
@@ -98,9 +109,20 @@ func RunPlatform(
 	if err := cleanupPayloadProcessingHPA(ctx, c, params, log); err != nil {
 		return nil, fmt.Errorf("cleanup payload-processing HPA: %w", err)
 	}
+	if err := cleanupPayloadPreProcessingHPA(ctx, c, params, log); err != nil {
+		return nil, fmt.Errorf("cleanup payload-pre-processing HPA: %w", err)
+	}
+
+	ippEnvoyFilter := inspectIPPEnvoyFilter(ctx, log, c, resources, params, off, reason, configUID(mcfg))
 
 	if err := ApplyRendered(ctx, c, scheme, tenant, appNs, mcfg, resources); err != nil {
 		return nil, fmt.Errorf("apply: %w", err)
+	}
+	// applied builds the result of a reconcile that got past ApplyRendered.
+	applied := func(res RunResult) *RunResult {
+		res.Warnings = params.Warnings
+		res.IPPEnvoyFilter = ippEnvoyFilter
+		return &res
 	}
 
 	if err := syncMaaSParametersConfigMap(ctx, c, appNs, params, log); err != nil {
@@ -116,16 +138,16 @@ func RunPlatform(
 		return nil, fmt.Errorf("deployment status: %w", err)
 	}
 	if !ready {
-		return &RunResult{DeploymentPending: true, Detail: detail, Warnings: params.Warnings}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: detail}), nil
 	}
 	ready, detail, err = PayloadProcessingEnvoyFilterReady(ctx, c, params.GatewayNamespace, params.GatewayName, tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("payload-processing EnvoyFilter status: %w", err)
 	}
 	if !ready {
-		return &RunResult{DeploymentPending: true, Detail: detail, Warnings: params.Warnings}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: detail}), nil
 	}
-	return &RunResult{Warnings: params.Warnings}, nil
+	return applied(RunResult{}), nil
 }
 
 // Run executes the Tenant platform pipeline (dependencies → prerequisites → render → apply → status).
@@ -295,24 +317,33 @@ func cleanupPayloadProcessingHPA(ctx context.Context, c client.Client, params Pl
 		// Autoscaling is enabled; the HPA is (being) created, nothing to clean up.
 		return nil
 	}
+	return deleteOrphanedHPA(ctx, c, params.GatewayNamespace, PayloadProcessingHPAName(params.TenantIdentifier), "payload-processing", log)
+}
 
-	tenantID := params.TenantIdentifier
-	hpaName := PayloadProcessingHPAName(tenantID)
+// cleanupPayloadPreProcessingHPA deletes the payload-pre-processing HPA when autoscaling is disabled.
+func cleanupPayloadPreProcessingHPA(ctx context.Context, c client.Client, params PlatformParams, log logr.Logger) error {
+	if params.PayloadPreProcessingAutoscaling {
+		return nil
+	}
+	return deleteOrphanedHPA(ctx, c, params.GatewayNamespace, PayloadPreProcessingHPAName(params.TenantIdentifier), "payload-pre-processing", log)
+}
+
+func deleteOrphanedHPA(ctx context.Context, c client.Client, namespace, hpaName, logLabel string, log logr.Logger) error {
 	hpa := &unstructured.Unstructured{}
 	hpa.SetGroupVersionKind(GVKHPA)
-	key := types.NamespacedName{Namespace: params.GatewayNamespace, Name: hpaName}
+	key := types.NamespacedName{Namespace: namespace, Name: hpaName}
 
 	if err := c.Get(ctx, key, hpa); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil // No HPA exists, nothing to clean up.
 		}
-		return fmt.Errorf("get HPA %s/%s: %w", params.GatewayNamespace, hpaName, err)
+		return fmt.Errorf("get HPA %s/%s: %w", namespace, hpaName, err)
 	}
 
-	log.Info("Deleting orphaned payload-processing HPA (autoscaling disabled)",
-		"hpa", hpaName, "namespace", params.GatewayNamespace)
+	log.Info("Deleting orphaned "+logLabel+" HPA (autoscaling disabled)",
+		"hpa", hpaName, "namespace", namespace)
 	if err := c.Delete(ctx, hpa); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete HPA %s/%s: %w", params.GatewayNamespace, hpaName, err)
+		return fmt.Errorf("delete HPA %s/%s: %w", namespace, hpaName, err)
 	}
 	return nil
 }

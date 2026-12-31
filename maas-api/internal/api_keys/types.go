@@ -24,6 +24,8 @@ type ApiKey struct {
 	Name           string   `json:"name"`
 	Description    string   `json:"description,omitempty"`
 	Username       string   `json:"username,omitempty"`
+	DisplayName    string   `json:"displayName,omitempty"`  // User-friendly name snapshot at creation (display-only, never used for authorization)
+	Issuer         string   `json:"issuer,omitempty"`       // Identity provider that issued the minting token (provenance only, never used for authorization)
 	Subscription   string   `json:"subscription,omitempty"` // MaaSSubscription name bound at mint time
 	Tenant         string   `json:"tenant,omitempty"`
 	Groups         []string `json:"groups,omitempty"` // User's groups at creation (immutable snapshot for authorization)
@@ -39,12 +41,17 @@ type ValidationResult struct {
 	Valid        bool     `json:"valid"`
 	UserID       string   `json:"userId,omitempty"`
 	Username     string   `json:"username,omitempty"`
+	DisplayName  string   `json:"displayName,omitempty"` // Display-only name snapshot from the key record; authorization uses Username
+	Issuer       string   `json:"issuer,omitempty"`      // Provenance snapshot from the key record; authorization uses Username
 	KeyID        string   `json:"keyId,omitempty"`
 	KeyName      string   `json:"keyName,omitempty"`      // User-provided name for the key
 	Groups       []string `json:"groups,omitempty"`       // User groups for subscription-based authorization
 	Subscription string   `json:"subscription,omitempty"` // MaaSSubscription name from DB (Authorino → subscription-info)
 	Tenant       string   `json:"tenant"`                 // Tenant bound at key creation (always present, empty string for legacy keys)
-	Reason       string   `json:"reason,omitempty"`       // If invalid: "key not found", "revoked", etc.
+	// ExpiresAt is RFC3339 and empty for keys that never expire. Authorino caches
+	// the validation response, so the gateway checks it on every request.
+	ExpiresAt string `json:"expiresAt,omitempty"`
+	Reason    string `json:"reason,omitempty"` // If invalid: "key not found", "revoked", etc.
 }
 
 // PaginationParams holds pagination parameters.
@@ -94,8 +101,35 @@ type SearchFilters struct {
 	// Subscription filter
 	Subscription *string `json:"subscription,omitempty"` // Filter by bound subscription name
 
+	// Identity format filter: "sub" selects keys minted with subject-claim
+	// identity (issuer recorded at mint time); "name" selects keys whose
+	// stored identity is a login name (no issuer recorded — either minted
+	// under login-handle identity resolution, or via OpenShift token
+	// authentication). Useful for tracking which identity format each key
+	// was minted under during a tenant migration.
+	//
+	// The "name" classification is inferred from the absent issuer: keys
+	// minted via OpenShift token authentication never record an issuer
+	// (TokenReview identities have no issuer claim), so they always match
+	// "name" regardless of when they were minted. They are identifiable by
+	// their username form (e.g. system:serviceaccount:*) and are not
+	// affected by the identity-mode change.
+	IdentityFormat *string `json:"identityFormat,omitempty"`
+
 	// Ephemeral key filter
 	IncludeEphemeral *bool `json:"includeEphemeral,omitempty"` // Include ephemeral keys in results (default: false)
+}
+
+// Valid identity format filter values.
+const (
+	IdentityFormatName = "name"
+	IdentityFormatSub  = "sub"
+)
+
+// ValidIdentityFormats enumerates accepted identityFormat filter values.
+var ValidIdentityFormats = map[string]bool{
+	IdentityFormatName: true,
+	IdentityFormatSub:  true,
 }
 
 // SortParams specifies sorting criteria.

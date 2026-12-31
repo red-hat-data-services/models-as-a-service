@@ -71,6 +71,9 @@ func PostRender(ctx context.Context, log logr.Logger, tenant client.Object, reso
 	if err := configurePayloadProcessingHPA(log, &filteredResources, params); err != nil {
 		return nil, err
 	}
+	if err := configurePayloadPreProcessingHPA(log, &filteredResources, params); err != nil {
+		return nil, err
+	}
 	if err := applyPlatformParams(log, filteredResources, params); err != nil {
 		return nil, err
 	}
@@ -221,7 +224,7 @@ func patchAuthPolicyWithOIDC(log logr.Logger, resource *unstructured.Unstructure
 		return fmt.Errorf("failed to set oidc-client-bound: %w", err)
 	}
 	if err := unstructured.SetNestedField(resource.Object, map[string]any{
-		"expression": `has(auth.identity.preferred_username) ? auth.identity.preferred_username : (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username)`,
+		"expression": `has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username`,
 	}, "spec", "rules", "response", "success", "headers", "X-MaaS-Username-OC", "plain"); err != nil {
 		return fmt.Errorf("failed to set X-MaaS-Username-OC: %w", err)
 	}
@@ -352,16 +355,70 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 	if !params.PayloadProcessingAutoscaling {
 		return nil
 	}
+	return appendIPPWorkloadHPA(log, resources, ippHPAConfig{
+		name:               PayloadProcessingHPAName(params.TenantIdentifier),
+		deployment:         PayloadProcessingDeploymentName(params.TenantIdentifier),
+		namespace:          params.GatewayNamespace,
+		minReplicas:        params.PayloadProcessingReplicas,
+		maxReplicas:        params.PayloadProcessingMaxReplicas,
+		targetCPU:          params.PayloadProcessingTargetCPU,
+		targetMemory:       params.PayloadProcessingTargetMemory,
+		logLabel:           "payload-processing",
+		defaultMinReplicas: 2,
+	})
+}
 
-	tenantID := params.TenantIdentifier
-	gatewayNamespace := params.GatewayNamespace
-	hpaName := PayloadProcessingHPAName(tenantID)
-	deploymentName := PayloadProcessingDeploymentName(tenantID)
+// configurePayloadPreProcessingHPA appends an HPA for payload-pre-processing when autoscaling is enabled.
+func configurePayloadPreProcessingHPA(log logr.Logger, resources *[]unstructured.Unstructured, params PlatformParams) error {
+	if !params.PayloadPreProcessingAutoscaling {
+		return nil
+	}
+	return appendIPPWorkloadHPA(log, resources, ippHPAConfig{
+		name:               PayloadPreProcessingHPAName(params.TenantIdentifier),
+		deployment:         PayloadPreProcessingDeploymentName(params.TenantIdentifier),
+		namespace:          params.GatewayNamespace,
+		minReplicas:        params.PayloadPreProcessingReplicas,
+		maxReplicas:        params.PayloadPreProcessingMaxReplicas,
+		targetCPU:          params.PayloadPreProcessingTargetCPU,
+		targetMemory:       params.PayloadPreProcessingTargetMemory,
+		logLabel:           "payload-pre-processing",
+		defaultMinReplicas: 1,
+	})
+}
 
-	// Determine minReplicas: use the replica annotation as the floor, default 1.
-	minReplicas := int64(1)
-	if params.PayloadProcessingReplicas != nil {
-		minReplicas = int64(*params.PayloadProcessingReplicas)
+type ippHPAConfig struct {
+	name         string
+	deployment   string
+	namespace    string
+	minReplicas  *int32
+	maxReplicas  int32
+	targetCPU    int32
+	targetMemory int32
+	logLabel     string
+	// defaultMinReplicas is the floor used when minReplicas is unset.
+	//
+	// Default the floor to 2 for payload-processing: outlier detection only
+	// ejects an endpoint while another keeps serving (Envoy skips an ejection
+	// that would exceed maxEjectionPercent), so an autoscaled tenant that does
+	// not set replicas would otherwise run a single endpoint where the policy
+	// does nothing. The pre-processor is fail-open and ejects its only endpoint
+	// by design, so it keeps a floor of 1.
+	defaultMinReplicas int32
+}
+
+func appendIPPWorkloadHPA(log logr.Logger, resources *[]unstructured.Unstructured, cfg ippHPAConfig) error {
+	minReplicas := int64(cfg.defaultMinReplicas)
+	if cfg.minReplicas != nil {
+		minReplicas = int64(*cfg.minReplicas)
+	}
+
+	// Raise the cap to the floor if a tenant enabled autoscaling with a lower
+	// maxReplicas, so the HPA is never rendered with minReplicas > maxReplicas.
+	maxReplicas := int64(cfg.maxReplicas)
+	if maxReplicas < minReplicas {
+		log.Info("Raising autoscaling maxReplicas to the replica floor",
+			"requestedMaxReplicas", maxReplicas, "minReplicas", minReplicas)
+		maxReplicas = minReplicas
 	}
 
 	hpa := &unstructured.Unstructured{
@@ -369,17 +426,17 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 			"apiVersion": "autoscaling/v2",
 			"kind":       "HorizontalPodAutoscaler",
 			"metadata": map[string]any{
-				"name":      hpaName,
-				"namespace": gatewayNamespace,
+				"name":      cfg.name,
+				"namespace": cfg.namespace,
 			},
 			"spec": map[string]any{
 				"scaleTargetRef": map[string]any{
 					"apiVersion": "apps/v1",
 					"kind":       "Deployment",
-					"name":       deploymentName,
+					"name":       cfg.deployment,
 				},
 				"minReplicas": minReplicas,
-				"maxReplicas": int64(params.PayloadProcessingMaxReplicas),
+				"maxReplicas": maxReplicas,
 				"metrics": []any{
 					map[string]any{
 						"type": "Resource",
@@ -387,7 +444,7 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 							"name": "cpu",
 							"target": map[string]any{
 								"type":               "Utilization",
-								"averageUtilization": int64(params.PayloadProcessingTargetCPU),
+								"averageUtilization": int64(cfg.targetCPU),
 							},
 						},
 					},
@@ -397,7 +454,7 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 							"name": "memory",
 							"target": map[string]any{
 								"type":               "Utilization",
-								"averageUtilization": int64(params.PayloadProcessingTargetMemory),
+								"averageUtilization": int64(cfg.targetMemory),
 							},
 						},
 					},
@@ -434,14 +491,14 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 		},
 	}
 
-	log.V(2).Info("Appending payload-processing HPA",
-		"name", hpaName,
-		"namespace", gatewayNamespace,
-		"scaleTarget", deploymentName,
+	log.V(2).Info("Appending "+cfg.logLabel+" HPA",
+		"name", cfg.name,
+		"namespace", cfg.namespace,
+		"scaleTarget", cfg.deployment,
 		"minReplicas", minReplicas,
-		"maxReplicas", params.PayloadProcessingMaxReplicas,
-		"targetCPU", params.PayloadProcessingTargetCPU,
-		"targetMemory", params.PayloadProcessingTargetMemory)
+		"maxReplicas", maxReplicas,
+		"targetCPU", cfg.targetCPU,
+		"targetMemory", cfg.targetMemory)
 	*resources = append(*resources, *hpa)
 	return nil
 }

@@ -79,7 +79,13 @@ func (s *Selector) buildModelIndex() map[string]*unstructured.Unstructured {
 
 // resolveModelAlias maps a body-based-routing model identity (e.g. publisher ID
 // or targetModel) back to canonical "namespace/name" using MaaSModelRef
-// status.resolvedModelAlias. Returns the input unchanged when no alias matches.
+// status.resolvedModelAlias. Returns the input unchanged when no alias matches,
+// or when several MaaSModelRefs carry the alias: a shared model has one
+// modelRef per tenant in the model's namespace, and distinct models may share
+// a client-facing name across namespaces — rewriting to an arbitrary carrier
+// would fail every other tenant's subscription matching. The raw name is left
+// for findModelRef to match against the caller's own subscription, which is
+// the tenant-scoped disambiguator.
 func (s *Selector) resolveModelAlias(requestedModel string) string {
 	if s.modelLister == nil || requestedModel == "" {
 		return requestedModel
@@ -88,11 +94,23 @@ func (s *Selector) resolveModelAlias(requestedModel string) string {
 	if err != nil {
 		return requestedModel
 	}
+	resolved := ""
 	for _, u := range items {
 		alias, found, _ := unstructured.NestedString(u.Object, "status", "resolvedModelAlias")
-		if found && alias == requestedModel {
-			return u.GetNamespace() + "/" + u.GetName()
+		if !found || alias != requestedModel {
+			continue
 		}
+		if resolved != "" {
+			// The alias is shared by several MaaSModelRefs (per-tenant
+			// modelRefs for one shared model, or distinct models with one
+			// client-facing name): leave the raw name so findModelRef
+			// matches it against the caller's own subscription.
+			return requestedModel
+		}
+		resolved = u.GetNamespace() + "/" + u.GetName()
+	}
+	if resolved != "" {
+		return resolved
 	}
 	return requestedModel
 }
@@ -219,7 +237,7 @@ func (s *Selector) Select(groups []string, username string, requestedSubscriptio
 				if err := checkModelHealth(&sub, requestedModel); err != nil {
 					return nil, err
 				}
-				return toResponseWithResolvedModel(&sub, requestedModel), nil
+				return s.toSelectionResponse(&sub, groups, username, requestedModel), nil
 			}
 		}
 
@@ -239,7 +257,7 @@ func (s *Selector) Select(groups []string, username string, requestedSubscriptio
 				if err := checkModelHealth(&sub, requestedModel); err != nil {
 					return nil, err
 				}
-				return toResponseWithResolvedModel(&sub, requestedModel), nil
+				return s.toSelectionResponse(&sub, groups, username, requestedModel), nil
 			}
 		}
 
@@ -268,7 +286,7 @@ func (s *Selector) Select(groups []string, username string, requestedSubscriptio
 		if err := checkModelHealth(&accessibleSubs[0], requestedModel); err != nil {
 			return nil, err
 		}
-		return toResponseWithResolvedModel(&accessibleSubs[0], requestedModel), nil
+		return s.toSelectionResponse(&accessibleSubs[0], groups, username, requestedModel), nil
 	}
 
 	// User has multiple subscriptions - require explicit selection
@@ -598,6 +616,12 @@ func subscriptionIncludesModel(sub *subscription, requestedModel string) bool {
 // holds the model name from the request body, not the CRD namespace/name.
 // Raw model names may themselves contain "/", so alias matching runs even
 // when the value parses as namespace/name.
+//
+// A namespace/name pair that matches no exact modelRef falls back to the
+// modelRef's resolved alias within that namespace. When the alias is carried
+// by several distinct modelRefs in the subscription, none is returned: a
+// client-facing identity claimed twice is ambiguous, and an arbitrary
+// pick could authorize against the wrong modelRef's rate limits.
 func findModelRef(sub *subscription, requestedModel string) *ModelRefInfo {
 	parts := strings.SplitN(requestedModel, "/", 2)
 	if len(parts) == 2 {
@@ -605,6 +629,25 @@ func findModelRef(sub *subscription, requestedModel string) *ModelRefInfo {
 			if sub.ModelRefs[i].Namespace == parts[0] && sub.ModelRefs[i].Name == parts[1] {
 				return &sub.ModelRefs[i]
 			}
+		}
+		// Path-routed requests carry the client-facing model name as the
+		// pair's name segment, but the modelRef may be named differently
+		// (renamed models, per-tenant modelRefs for a shared model). Fall
+		// back to the pair's namespace plus the modelRef's resolved alias,
+		// which carries the client-facing name.
+		var aliasMatch *ModelRefInfo
+		for i := range sub.ModelRefs {
+			ref := &sub.ModelRefs[i]
+			if ref.ModelName == "" || ref.Namespace != parts[0] || ref.ModelName != parts[1] {
+				continue
+			}
+			if aliasMatch != nil && aliasMatch.Name != ref.Name {
+				return nil
+			}
+			aliasMatch = ref
+		}
+		if aliasMatch != nil {
+			return aliasMatch
 		}
 	}
 	for i := range sub.ModelRefs {
@@ -854,7 +897,57 @@ func toResponse(sub *subscription) *SelectResponse {
 func toResponseWithResolvedModel(sub *subscription, resolvedModel string) *SelectResponse {
 	resp := toResponse(sub)
 	resp.ResolvedModel = resolvedModel
+	if sub == nil {
+		return resp
+	}
+	// TRLP limits are keyed on the modelref, not the requested identity: a
+	// request carrying a client-facing alias (bare or as a pair's name
+	// segment) must resolve to the matched ref's namespace/name so its rate
+	// limits apply. selected_subscription_key is built from this value, and
+	// the model TRLP's when predicates list the modelref identity — leaving
+	// a shared alias unresolved would drop the request onto the gateway
+	// default-deny limit (RHAI-135613). An exact pair already equals the
+	// ref's identity.
+	if ref := findModelRef(sub, resolvedModel); ref != nil {
+		resp.ResolvedModel = ref.Namespace + "/" + ref.Name
+	}
 	return resp
+}
+
+// toSelectionResponse is the response for the selected subscription, with the access decision for the user.
+func (s *Selector) toSelectionResponse(sub *subscription, groups []string, username, requestedModel string) *SelectResponse {
+	resp := toResponseWithResolvedModel(sub, requestedModel)
+	resp.AccessAllowed = s.isModelAccessAllowed(sub, groups, username, requestedModel)
+	resp.SelectedGuardrailChecks = &map[string]bool{}
+	return resp
+}
+
+// isModelAccessAllowed reports whether a MaaSAuthPolicy grants the user the requested model of sub.
+func (s *Selector) isModelAccessAllowed(sub *subscription, groups []string, username, requestedModel string) bool {
+	if sub.DeletionTimestamp != nil {
+		return false
+	}
+	if requestedModel == "" {
+		return true
+	}
+	if s.accessChecker == nil {
+		return false
+	}
+	authorizedSet := s.accessChecker.AuthorizedModels(groups, username)
+
+	// A namespace/name pair names one modelRef. Another one that the user may use and that has
+	// this name as its alias must not replace it.
+	if ns, name, ok := strings.Cut(requestedModel, "/"); ok {
+		for _, ref := range sub.ModelRefs {
+			if ref.Namespace == ns && ref.Name == name {
+				return authorizedSet[authpolicy.ModelKey{Namespace: ns, Name: name}]
+			}
+		}
+	}
+	// Several modelRefs can share an alias. One that the user may use is enough.
+	authorizedSub := *sub
+	authorizedSub.ModelRefs = filterAuthorizedModels(sub.ModelRefs, authorizedSet)
+	return findModelRef(&authorizedSub, requestedModel) != nil
 }
 
 // NoSubscriptionError indicates no matching subscription found.

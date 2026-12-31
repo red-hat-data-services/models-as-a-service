@@ -82,8 +82,8 @@ type MaaSAuthPolicyReconciler struct {
 	// Applies to apiKeyValidation and subscription-info metadata evaluators.
 	MetadataCacheTTL int64
 
-	// AuthzCacheTTL is the TTL in seconds for Authorino OPA authorization caching.
-	// Applies to auth-valid, subscription-valid, and require-group-membership authorization evaluators.
+	// AuthzCacheTTL is deprecated and has no effect. Authorization results are
+	// recomputed from metadata on every request.
 	AuthzCacheTTL int64
 
 	// Recorder emits Kubernetes events for conflict detection warnings.
@@ -98,28 +98,11 @@ type oidcConfig struct {
 	IssuerURL string
 	ClientID  string
 	TTL       int
-}
-
-// authzCacheTTL returns the safe TTL for authorization caches that depend on metadata.
-// Authorization cache entries must not outlive their dependent metadata cache entries,
-// otherwise stale metadata can lead to incorrect authorization decisions.
-// Returns the minimum of AuthzCacheTTL and MetadataCacheTTL, clamped to non-negative values.
-func (r *MaaSAuthPolicyReconciler) authzCacheTTL() int64 {
-	metadata := r.MetadataCacheTTL
-	authz := r.AuthzCacheTTL
-
-	// Defensive: clamp negative values to 0 (should be caught at startup, but defensive)
-	if metadata < 0 {
-		metadata = 0
-	}
-	if authz < 0 {
-		authz = 0
-	}
-
-	if authz < metadata {
-		return authz
-	}
-	return metadata
+	// UseOIDCSub reports whether the tenant uses subject-claim (sub) identity
+	// resolution and issuer capture. It is the default for AITenant-managed
+	// tenants and is disabled only when the use-oidc-sub annotation is set to
+	// "false" (added automatically to tenants predating the change).
+	UseOIDCSub bool
 }
 
 // fetchTenantIdentifier fetches the tenant identifier from the tenant config in the given namespace.
@@ -261,9 +244,10 @@ func (r *MaaSAuthPolicyReconciler) fetchOIDCConfig(ctx context.Context, log logr
 		"source", platformContext.Source)
 
 	return &oidcConfig{
-		IssuerURL: oidc.IssuerURL,
-		ClientID:  oidc.ClientID,
-		TTL:       ttl,
+		IssuerURL:  oidc.IssuerURL,
+		ClientID:   oidc.ClientID,
+		TTL:        ttl,
+		UseOIDCSub: platformContext.UseOIDCSub,
 	}
 }
 
@@ -356,27 +340,57 @@ func (r *MaaSAuthPolicyReconciler) hasLegacyModelAuthPolicy(ctx context.Context,
 
 // CEL sub-expressions reused across Authorino cache-key selectors.
 // These handle API keys, OIDC tokens, and Kubernetes tokens.
+//
+// OIDC identity selection is tenant-configurable: tenants resolve identity
+// from the token's subject claim (sub) by default; tenants annotated with
+// maas.opendatahub.io/use-oidc-sub "false" (added automatically to tenants
+// predating the change) keep the legacy login-handle claim. API key and
+// Kubernetes token branches are identical in both modes.
 const (
-	// celUserID extracts user ID from API key, OIDC, or K8s token
-	// Used for cache keys (UUID for API keys, username for others)
-	// API key: uses apiKeyValidation.userId (database UUID)
-	// OIDC: uses preferred_username or sub (from JWT claims)
-	// K8s: uses user.username (from TokenReview)
-	celUserID = `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
+	// oidcIdentityClaim is the CEL expression selecting the OIDC identity
+	// value when the tenant resolves identity from the subject claim (sub).
+	// Kubernetes tokens fall back to user.username.
+	oidcIdentityClaim = `(has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username)`
+
+	// legacyOIDCIdentityClaim is the CEL expression for tenants that have not
+	// opted in to subject-claim identity: the login handle chosen at the
+	// identity provider, falling back to the subject claim when absent.
+	legacyOIDCIdentityClaim = `(has(auth.identity.preferred_username) ? auth.identity.preferred_username ` +
+		`: (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username))`
+)
+
+// oidcIdentityCEL returns the CEL expression selecting the OIDC identity value
+// for the tenant's configured identity mode.
+func oidcIdentityCEL(useSub bool) string {
+	if useSub {
+		return oidcIdentityClaim
+	}
+	return legacyOIDCIdentityClaim
+}
+
+// celUserID extracts user ID from API key, OIDC, or K8s token.
+// Used for cache keys (UUID for API keys, username for others).
+// API key: uses apiKeyValidation.userId (database UUID).
+// OIDC: uses the tenant-configured identity claim.
+// K8s: uses user.username (from TokenReview).
+func celUserID(useSub bool) string {
+	return `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
 		`? auth.metadata.apiKeyValidation.userId ` +
-		`: (has(auth.identity.preferred_username) ? auth.identity.preferred_username ` +
-		`: (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username))`
+		`: ` + oidcIdentityCEL(useSub)
+}
 
-	// celUsername extracts username for subscription ownership checks
-	// Unlike celUserID (which uses UUID for API key cache keys), this always uses the actual username
-	// API key: uses apiKeyValidation.username (service account name)
-	// OIDC: uses preferred_username or sub (from JWT claims)
-	// K8s: uses user.username (from TokenReview)
-	celUsername = `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
+// celUsername extracts username for subscription ownership checks.
+// Unlike celUserID (which uses UUID for API key cache keys), this always uses the actual username.
+// API key: uses apiKeyValidation.username (service account name).
+// OIDC: uses the tenant-configured identity claim.
+// K8s: uses user.username (from TokenReview).
+func celUsername(useSub bool) string {
+	return `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
 		`? auth.metadata.apiKeyValidation.username ` +
-		`: (has(auth.identity.preferred_username) ? auth.identity.preferred_username ` +
-		`: (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username))`
+		`: ` + oidcIdentityCEL(useSub)
+}
 
+const (
 	// celGroups extracts groups from API key, OIDC, or K8s token
 	// API key: uses apiKeyValidation.groups (snapshot at key creation)
 	// OIDC: uses groups claim (no .user. prefix)
@@ -387,6 +401,13 @@ const (
 
 	safeGroupNamePattern = `^[A-Za-z0-9:._/ -]+$`
 	celOIDCGroupsSafe    = `auth.identity.groups.all(g, g.matches('` + safeGroupNamePattern + `'))`
+
+	// celDisplayName renders the X-MaaS-Display-Name header for non-API-key
+	// identities. It is display-only metadata: authorization, rate limiting,
+	// and telemetry identity use the sub-based username. The IdP's display-name
+	// claim is preferred, with the login handle as fallback.
+	celDisplayName = `has(auth.identity.name) ? auth.identity.name : ` +
+		`(has(auth.identity.preferred_username) ? auth.identity.preferred_username : '')`
 
 	// celTokenGroupsHeaderJSON renders the X-MaaS-Group header for non-API-key
 	// identities. OIDC tokens may omit or provide an empty groups claim, but API
@@ -442,24 +463,75 @@ const maasGatewayAuthPolicyName = "maas-gateway-auth"
 // favor of maas-gateway-auth. Kept only for upgrade cleanup of stale cluster resources.
 const legacyGatewayDefaultAuthPolicyName = "gateway-default-auth"
 
-// gatewayAuthzCacheKeySelector builds the cache-key expression for gateway-level
-// model authorization checks: "userId|groups|modelIdentity".
-// This prevents authz cache collisions across different model targets.
-func gatewayAuthzCacheKeySelector() string {
-	return fmt.Sprintf(
-		`(%s) + "|" + (%s).join(",") + "|" + %s`,
-		celUserID, celGroups, celModelIdentity,
+// subscriptionGatewayCacheKeyExpression builds a collision-safe key for gateway-level selection.
+// It length-prefixes every value so opaque group names cannot collide with separators.
+//
+// The key must cover every input of the subscription-info request body. For an API key,
+// maas-api returns groups, username and subscription from the stored key row, which never
+// changes. The API-key key still carries the username and subscription, which are cheap,
+// and leaves out only the group list, which is what grows. Other identities, and API keys
+// without a key ID, use the full key.
+func subscriptionGatewayCacheKeyExpression(useSub bool) string {
+	//nolint:gosec // CEL expression, not a credential
+	apiKey := `(has(auth.metadata) && has(auth.metadata.apiKeyValidation))`
+	hasAPIKeyID := `(` + apiKey + ` && "keyId" in auth.metadata.apiKeyValidation && auth.metadata.apiKeyValidation.keyId != "")`
+	identitySource := `(` + apiKey + ` ? "api-key" : (has(auth.identity.iss) ? "oidc" : "token-review"))`
+	issuer := `(!` + apiKey + ` && has(auth.identity.iss) ? auth.identity.iss : "")`
+	subject := `(!` + apiKey + ` && has(auth.identity.sub) ? auth.identity.sub : "")`
+	requestedSubscription := `("x-maas-subscription" in request.headers ? request.headers["x-maas-subscription"] : "")`
+	groupList := `(` + celGroups + `)`
+	groups := `string(size(` + groupList + `)) + ":" + ` +
+		groupList + `.map(g, string(size(g)) + ":" + g).join("")`
+	model := `(` + celModelIdentity + `)`
+	apiKeyCacheKey := lengthPrefixedCacheKey(
+		`"api-key-id"`,
+		`auth.metadata.apiKeyValidation.keyId`,
+		`auth.metadata.apiKeyValidation.username`,
+		`auth.metadata.apiKeyValidation.subscription`,
+		model,
 	)
+	fullCacheKey := lengthPrefixedCacheKey(
+		identitySource,
+		celUserID(useSub),
+		celUsername(useSub),
+		issuer,
+		subject,
+		groups,
+		celSubscription,
+		requestedSubscription,
+		model,
+	)
+	return `(` + hasAPIKeyID + ` ? ` + apiKeyCacheKey + ` : ` + fullCacheKey + `)`
 }
 
-// subscriptionGatewayCacheKeySelector builds the cache-key expression for the gateway-level
-// subscription-info and subscription-valid evaluators: "userId|groups|subscription|modelIdentity".
-// Model identity is derived dynamically from X-Gateway-Model-Name header or request path.
-func subscriptionGatewayCacheKeySelector() string {
-	return fmt.Sprintf(
-		`(%s) + "|" + (%s).join(",") + "|" + (%s) + "|" + %s`,
-		celUserID, celGroups, celSubscription, celModelIdentity,
-	)
+// lengthPrefixedCacheKey joins CEL string expressions as "<length>:<value>". Each value must
+// evaluate to a string; the length prefixes then make the encoding unambiguous, so keys built
+// from different values stay distinct.
+func lengthPrefixedCacheKey(values ...string) string {
+	parts := make([]string, len(values))
+	for i, value := range values {
+		parts[i] = `string(size(` + value + `)) + ":" + (` + value + `)`
+	}
+	return strings.Join(parts, ` + `)
+}
+
+// withMetadataCache adds a cache block when caching is enabled. Authorino
+// replaces a TTL of zero with its default TTL, so zero must omit the block.
+//
+// The key is wrapped in a one-element list. Authorino's cache stores a string
+// key as it is but any other key as its MD5 (gocache v1.2.0 getCacheKey), so a
+// key that grows with the user's groups no longer counts against Authorino's
+// per-entry size limit, and raw API keys are never stored. Once Authorino hashes
+// keys itself (Kuadrant/authorino#706) the list is still hashed exactly once, so
+// drop the wrap when every supported RHCL ships that.
+func (r *MaaSAuthPolicyReconciler) withMetadataCache(rule map[string]any, expression string) map[string]any {
+	if r.MetadataCacheTTL > 0 {
+		rule["cache"] = map[string]any{
+			"key": map[string]any{"expression": "[" + expression + "]"},
+			"ttl": r.MetadataCacheTTL,
+		}
+	}
+	return rule
 }
 
 //+kubebuilder:rbac:groups=maas.opendatahub.io,resources=maasauthpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -761,6 +833,12 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(modelAccessJSON st
 		maasAPIServiceName = fmt.Sprintf("maas-api-%s", tenantID)
 	}
 
+	// useSub selects the tenant-configured OIDC identity mode: subject-claim
+	// (sub) identity with issuer capture by default, or when the AITenant
+	// carries a use-oidc-sub annotation other than "false"; legacy
+	// login-handle identity when the annotation is "false".
+	useSub := oidc != nil && oidc.UseOIDCSub
+
 	apiKeyValidationURL := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/internal/v1/api-keys/validate", maasAPIServiceName, r.InfraNamespace)
 	subscriptionSelectorURL := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/internal/v1/subscriptions/select", maasAPIServiceName, r.InfraNamespace)
 
@@ -770,9 +848,150 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(modelAccessJSON st
   "username": %s,
   "requestedSubscription": `+celSubscription+`,
   "requestedModel": %s
-}`, celGroups, celUsername, celModelIdentity)
+}`, celGroups, celUsername(useSub), celModelIdentity)
 
 	celIsAPIKey, celIsNotAPIKey, celExtractKey := apiKeyCELPredicates(xAPIKeyEnabled)
+
+	// responseHeaders are injected into successful responses. API-key traffic
+	// (X-MaaS-*) echoes the mint-time snapshot from the key record; token
+	// traffic (X-MaaS-*-Token, renamed to the same header) resolves the value
+	// from the authenticated identity. Issuer headers are added below for
+	// subject-claim (non-"false" use-oidc-sub) tenants only.
+	responseHeaders := map[string]any{
+		"X-MaaS-Username": map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": celIsAPIKey,
+				},
+			},
+			"plain": map[string]any{
+				"selector": "auth.metadata.apiKeyValidation.username",
+			},
+			"metrics":  false,
+			"priority": int64(0),
+		},
+		"X-MaaS-Username-Token": map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": celIsNotAPIKey,
+				},
+			},
+			"plain": map[string]any{
+				"expression": oidcIdentityCEL(useSub),
+			},
+			"key":      "X-MaaS-Username",
+			"metrics":  false,
+			"priority": int64(1),
+		},
+		// X-MaaS-Display-Name carries the user-friendly name for display purposes
+		// only. Authorization, rate limiting, and telemetry identity use the
+		// X-MaaS-Username value, never this header. For raw-token traffic the
+		// name comes from the identity provider's display-name claim (falling
+		// back to the preferred login handle when no display name is set); for
+		// API-key traffic it comes from the mint-time display name snapshot in
+		// the key record.
+		"X-MaaS-Display-Name-Token": map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": celIsNotAPIKey,
+				},
+			},
+			"plain": map[string]any{
+				"expression": celDisplayName,
+			},
+			"key":      "X-MaaS-Display-Name",
+			"metrics":  false,
+			"priority": int64(1),
+		},
+		"X-MaaS-Display-Name": map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": celIsAPIKey,
+				},
+			},
+			"plain": map[string]any{
+				"selector": "auth.metadata.apiKeyValidation.displayName",
+			},
+			"metrics":  false,
+			"priority": int64(0),
+		},
+		"X-MaaS-Group": map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": celIsAPIKey,
+				},
+			},
+			"plain": map[string]any{
+				// NOTE: Manual JSON construction without escaping (CEL lacks JSON escape functions).
+				// Group names are validated on API key creation to reject quotes/backslashes.
+				// Kubernetes group names follow DNS rules (no special chars).
+				"expression": `size(auth.metadata.apiKeyValidation.groups) > 0 ? '["' + auth.metadata.apiKeyValidation.groups.join('","') + '"]' : '[]'`,
+			},
+			"metrics":  false,
+			"priority": int64(0),
+		},
+		"X-MaaS-Group-Token": map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": celIsNotAPIKey,
+				},
+			},
+			"plain": map[string]any{
+				"expression": celTokenGroupsHeaderJSON,
+			},
+			"key":      "X-MaaS-Group",
+			"metrics":  false,
+			"priority": int64(1),
+		},
+		// Only inject X-MaaS-Subscription when there is a real value to inject.
+		// An empty string injected for K8s tokens without a subscription header
+		// causes maas-api to filter by an empty subscription name and return 0 models.
+		// The old maas-api-auth-policy never injected this header for K8s tokens —
+		// only for API keys with a non-empty subscription field.
+		"X-MaaS-Subscription": map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": `(has(auth.metadata) && has(auth.metadata.apiKeyValidation) && auth.metadata.apiKeyValidation.subscription != "") || "x-maas-subscription" in request.headers`,
+				},
+			},
+			"plain": map[string]any{
+				"expression": celSubscription,
+			},
+			"metrics":  false,
+			"priority": int64(0),
+		},
+	}
+
+	if useSub {
+		// Issuer headers exist only for subject-claim (non-"false"
+		// use-oidc-sub) tenants: maas-api records the issuer in the key
+		// record at mint time; it is never used for authorization decisions.
+		responseHeaders["X-MaaS-Issuer-Token"] = map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": celIsNotAPIKey,
+				},
+			},
+			"plain": map[string]any{
+				"expression": `has(auth.identity.iss) ? auth.identity.iss : ''`,
+			},
+			"key":      "X-MaaS-Issuer",
+			"metrics":  false,
+			"priority": int64(1),
+		}
+		responseHeaders["X-MaaS-Issuer"] = map[string]any{
+			"when": []any{
+				map[string]any{
+					"predicate": celIsAPIKey,
+				},
+			},
+			"plain": map[string]any{
+				"selector": "auth.metadata.apiKeyValidation.issuer",
+			},
+			"metrics":  false,
+			"priority": int64(0),
+		}
+	}
 
 	authenticationRules := map[string]any{
 		"api-keys": map[string]any{
@@ -834,8 +1053,6 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(modelAccessJSON st
 		}
 	}
 
-	authValidCacheKey := `"api-key|" + (` + celExtractKey + `) + "|" + ` + celModelIdentity
-
 	// tenantGatewayIsolationRule is a stub that always allows. It will be replaced with a real
 	// maas-api call to verify the API key's tenant matches the gateway hostname when multi-tenant
 	// hostname routing is productised (prevents a Coke key from working on a Pepsi gateway).
@@ -848,6 +1065,28 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(modelAccessJSON st
 # matches the gateway hostname (prevents Coke key on Pepsi gateway).
 allow { true }`,
 		},
+	}
+
+	// regoUsernameResolution mirrors oidcIdentityCEL for the OPA model-access
+	// rule: the tenant-configured identity claim resolves the username for
+	// non-API-key callers (API keys always use their mint-time snapshot).
+	regoUsernameResolution := `username := input.auth.metadata.apiKeyValidation.username
+	{ object.get(input.auth, "metadata", {}).apiKeyValidation.username != "" }
+else := input.auth.identity.sub
+	{ object.get(input.auth, "identity", {}).sub != "" }
+else := input.auth.identity.user.username
+	{ object.get(input.auth, "identity", {}).user.username != "" }
+else := ""`
+	if !useSub {
+		regoUsernameResolution = `username := input.auth.metadata.apiKeyValidation.username
+	{ object.get(input.auth, "metadata", {}).apiKeyValidation.username != "" }
+else := input.auth.identity.preferred_username
+	{ object.get(input.auth, "identity", {}).preferred_username != "" }
+else := input.auth.identity.sub
+	{ object.get(input.auth, "identity", {}).sub != "" }
+else := input.auth.identity.user.username
+	{ object.get(input.auth, "identity", {}).user.username != "" }
+else := ""`
 	}
 
 	requireGroupMembershipRego := fmt.Sprintf(`
@@ -872,15 +1111,7 @@ model_identity := path_model_identity {
 	header_model_identity != ""
 } else := ""
 
-username := input.auth.metadata.apiKeyValidation.username
-	{ object.get(input.auth, "metadata", {}).apiKeyValidation.username != "" }
-else := input.auth.identity.preferred_username
-	{ object.get(input.auth, "identity", {}).preferred_username != "" }
-else := input.auth.identity.sub
-	{ object.get(input.auth, "identity", {}).sub != "" }
-else := input.auth.identity.user.username
-	{ object.get(input.auth, "identity", {}).user.username != "" }
-else := ""
+%s
 
 groups := input.auth.metadata.apiKeyValidation.groups
 	{ object.get(input.auth, "metadata", {}).apiKeyValidation.groups != [] }
@@ -910,7 +1141,7 @@ allow {
 	g := groups[_]
 	model_rules.groups[_] == g
 }
-`, modelAccessJSON)
+`, modelAccessJSON, regoUsernameResolution)
 
 	authorizationRules := map[string]any{
 		"tenant-gateway-isolation": tenantGatewayIsolationRule,
@@ -955,16 +1186,17 @@ allow {
 				"rego": `allow {
   object.get(input.auth.metadata, "apiKeyValidation", {})
   input.auth.metadata.apiKeyValidation.valid == true
+  unexpired
 }
 allow {
   not input.auth.metadata.apiKeyValidation
+}
+unexpired {
+  not input.auth.metadata.apiKeyValidation.expiresAt
+}
+unexpired {
+  time.now_ns() < time.parse_rfc3339_ns(input.auth.metadata.apiKeyValidation.expiresAt)
 }`,
-			},
-			"cache": map[string]any{
-				"key": map[string]any{
-					"selector": authValidCacheKey,
-				},
-				"ttl": r.authzCacheTTL(),
 			},
 		},
 		"subscription-valid": map[string]any{
@@ -984,24 +1216,12 @@ allow {
 	object.get(input.auth.metadata["subscription-info"], "deletionTimestamp", "") == ""
 }`,
 			},
-			"cache": map[string]any{
-				"key": map[string]any{
-					"selector": subscriptionGatewayCacheKeySelector(),
-				},
-				"ttl": r.authzCacheTTL(),
-			},
 		},
 		"require-group-membership": map[string]any{
 			"metrics":  false,
 			"priority": int64(0),
 			"opa": map[string]any{
 				"rego": requireGroupMembershipRego,
-			},
-			"cache": map[string]any{
-				"key": map[string]any{
-					"selector": gatewayAuthzCacheKeySelector(),
-				},
-				"ttl": r.authzCacheTTL(),
 			},
 		},
 	}
@@ -1053,7 +1273,7 @@ allow {
 
 	defaultsRules := map[string]any{
 		"metadata": map[string]any{
-			"apiKeyValidation": map[string]any{
+			"apiKeyValidation": r.withMetadataCache(map[string]any{
 				"when": []any{
 					map[string]any{
 						"predicate": celIsAPIKey,
@@ -1067,16 +1287,10 @@ allow {
 						"expression": `{"key": ` + celExtractKey + `}`,
 					},
 				},
-				"cache": map[string]any{
-					"key": map[string]any{
-						"selector": celExtractKey,
-					},
-					"ttl": r.MetadataCacheTTL,
-				},
 				"metrics":  false,
 				"priority": int64(0),
-			},
-			"subscription-info": map[string]any{
+			}, celExtractKey),
+			"subscription-info": r.withMetadataCache(map[string]any{
 				"when": []any{
 					map[string]any{
 						"predicate": celModelIdentityAvailable,
@@ -1090,100 +1304,32 @@ allow {
 						"expression": subscriptionInfoBody,
 					},
 				},
-				"cache": map[string]any{
-					"key": map[string]any{
-						"selector": subscriptionGatewayCacheKeySelector(),
-					},
-					"ttl": r.MetadataCacheTTL,
-				},
 				"metrics":  false,
 				"priority": int64(1),
-			},
+			}, subscriptionGatewayCacheKeyExpression(useSub)),
 		},
 		"authentication": authenticationRules,
 		"authorization":  authorizationRules,
 		"response": map[string]any{
 			"success": map[string]any{
-				"headers": map[string]any{
-					"X-MaaS-Username": map[string]any{
-						"when": []any{
-							map[string]any{
-								"predicate": celIsAPIKey,
-							},
-						},
-						"plain": map[string]any{
-							"selector": "auth.metadata.apiKeyValidation.username",
-						},
-						"metrics":  false,
-						"priority": int64(0),
-					},
-					"X-MaaS-Username-Token": map[string]any{
-						"when": []any{
-							map[string]any{
-								"predicate": celIsNotAPIKey,
-							},
-						},
-						"plain": map[string]any{
-							"expression": `has(auth.identity.preferred_username) ? auth.identity.preferred_username : (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username)`,
-						},
-						"key":      "X-MaaS-Username",
-						"metrics":  false,
-						"priority": int64(1),
-					},
-					"X-MaaS-Group": map[string]any{
-						"when": []any{
-							map[string]any{
-								"predicate": celIsAPIKey,
-							},
-						},
-						"plain": map[string]any{
-							// NOTE: Manual JSON construction without escaping (CEL lacks JSON escape functions).
-							// Group names are validated on API key creation to reject quotes/backslashes.
-							// Kubernetes group names follow DNS rules (no special chars).
-							"expression": `size(auth.metadata.apiKeyValidation.groups) > 0 ? '["' + auth.metadata.apiKeyValidation.groups.join('","') + '"]' : '[]'`,
-						},
-						"metrics":  false,
-						"priority": int64(0),
-					},
-					"X-MaaS-Group-Token": map[string]any{
-						"when": []any{
-							map[string]any{
-								"predicate": celIsNotAPIKey,
-							},
-						},
-						"plain": map[string]any{
-							"expression": celTokenGroupsHeaderJSON,
-						},
-						"key":      "X-MaaS-Group",
-						"metrics":  false,
-						"priority": int64(1),
-					},
-					// Only inject X-MaaS-Subscription when there is a real value to inject.
-					// An empty string injected for K8s tokens without a subscription header
-					// causes maas-api to filter by an empty subscription name and return 0 models.
-					// The old maas-api-auth-policy never injected this header for K8s tokens —
-					// only for API keys with a non-empty subscription field.
-					"X-MaaS-Subscription": map[string]any{
-						"when": []any{
-							map[string]any{
-								"predicate": `(has(auth.metadata) && has(auth.metadata.apiKeyValidation) && auth.metadata.apiKeyValidation.subscription != "") || "x-maas-subscription" in request.headers`,
-							},
-						},
-						"plain": map[string]any{
-							"expression": celSubscription,
-						},
-						"metrics":  false,
-						"priority": int64(0),
-					},
-				},
+				"headers": responseHeaders,
+
 				"filters": map[string]any{
 					"identity": map[string]any{
+						// Same guard as subscription-info. Without it the filter fails on
+						// /maas-api requests, and Authorino cancels the other priority-0
+						// response configs, dropping X-MaaS-* headers at random.
+						"when": []any{
+							map[string]any{
+								"predicate": celModelIdentityAvailable,
+							},
+						},
 						"json": map[string]any{
 							"properties": map[string]any{
 								"groups":     map[string]any{"expression": celGroups},
 								"groups_str": map[string]any{"expression": fmt.Sprintf(`(%s).join(",")`, celGroups)},
 								"userid": map[string]any{
-									"expression": celUsername,
+									"expression": celUsername(useSub),
 								},
 								"keyId": map[string]any{
 									"expression": `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ? auth.metadata.apiKeyValidation.keyId : ""`,
@@ -1343,6 +1489,24 @@ func specMatchesDesired(desired, current map[string]any) bool {
 	return reflect.DeepEqual(desiredNorm, currentNorm)
 }
 
+// cachesRulesNotDesired reports whether a live policy retains a cache block
+// that the desired spec no longer emits. This is needed because
+// specMatchesDesired intentionally ignores current-only fields.
+func cachesRulesNotDesired(desired, current map[string]any) bool {
+	for _, section := range []string{"metadata", "authorization"} {
+		currentRules, _, _ := unstructured.NestedMap(current, "defaults", "rules", section)
+		for name := range currentRules {
+			if _, cached, _ := unstructured.NestedFieldNoCopy(currentRules, name, "cache"); !cached {
+				continue
+			}
+			if _, wanted, _ := unstructured.NestedFieldNoCopy(desired, "defaults", "rules", section, name, "cache"); !wanted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // stripExtraFields recursively removes keys from current that do not exist
 // in desired, so that server-added defaults do not cause false mismatches.
 func stripExtraFields(current, desired map[string]any) {
@@ -1476,7 +1640,7 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicy(
 	if isTenantGateway {
 		setGatewayOwnerReference(gateway, existing)
 	}
-	if specMatchesDesired(spec, currentSpec) {
+	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) {
 		log.Info("gateway AuthPolicy unchanged, skipping update", "name", authPolicyName)
 		return false, nil
 	}
@@ -1570,8 +1734,19 @@ func (r *MaaSAuthPolicyReconciler) aggregateModelSubjectAllowlists(ctx context.C
 			entry.Users = deduplicateAndSort(entry.Users)
 			aggregate[key] = entry
 
+			// A shared model has one modelRef per tenant in the model's
+			// namespace, and several modelRefs may carry the same
+			// resolvedModelAlias. The alias key must merge contributions
+			// from every policy referencing a carrier, not overwrite: the
+			// gateway group-membership check uses the caller's identity
+			// against this entry, and dropping the other tenant's subjects
+			// would deny their valid requests (RHAI-135613). Subscription
+			// selection in maas-api remains the tenant-scoped authorizer.
 			for _, altKey := range r.resolveHeaderModelKeys(ctx, ref) {
-				aggregate[altKey] = entry
+				existing := aggregate[altKey]
+				existing.Groups = deduplicateAndSort(append(existing.Groups, entry.Groups...))
+				existing.Users = deduplicateAndSort(append(existing.Users, entry.Users...))
+				aggregate[altKey] = existing
 			}
 		}
 	}
@@ -2007,21 +2182,15 @@ func (r *MaaSAuthPolicyReconciler) updateStatus(ctx context.Context, policy *maa
 }
 
 // ValidateCacheTTLs validates that cache TTL configuration is valid.
-// Returns an error if either TTL is negative (fail-closed validation).
+// Returns an error if the metadata TTL is negative (fail-closed validation).
 func (r *MaaSAuthPolicyReconciler) ValidateCacheTTLs() error {
 	if r.MetadataCacheTTL < 0 {
 		return fmt.Errorf("metadata cache TTL must be non-negative, got %d", r.MetadataCacheTTL)
-	}
-	if r.AuthzCacheTTL < 0 {
-		return fmt.Errorf("authorization cache TTL must be non-negative, got %d", r.AuthzCacheTTL)
 	}
 	return nil
 }
 
 func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Validate cache TTL configuration
-	log := ctrl.Log.WithName("maas-authpolicy-controller")
-
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorderFor("maas-authpolicy-controller")
 	}
@@ -2029,14 +2198,6 @@ func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Reject negative TTL values
 	if err := r.ValidateCacheTTLs(); err != nil {
 		return err
-	}
-
-	if r.AuthzCacheTTL > r.MetadataCacheTTL {
-		log.Info("WARNING: Authorization cache TTL exceeds metadata cache TTL. "+
-			"Authorization caches will be capped at metadata TTL to prevent stale authorization decisions.",
-			"authzCacheTTL", r.AuthzCacheTTL,
-			"metadataCacheTTL", r.MetadataCacheTTL,
-			"effectiveAuthzTTL", r.authzCacheTTL())
 	}
 
 	// Watch Tenant so we re-reconcile when OIDC configuration changes.
