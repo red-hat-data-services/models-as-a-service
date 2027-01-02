@@ -1371,3 +1371,20 @@ func TestTenantCleanup_SkipsKindsThatAreNotInstalled(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(filter), filter))).To(BeTrue(),
 		"resources after the kind that isn't installed are still deleted")
 }
+
+func TestRequeueNoLaterThan(t *testing.T) {
+	for name, tc := range map[string]struct {
+		requeueAfter, retryAfter, want time.Duration
+	}{
+		"the platform run asks for nothing":  {requeueAfter: 20 * time.Second, want: 20 * time.Second},
+		"sooner than the pending requeue":    {requeueAfter: 20 * time.Second, retryAfter: 5 * time.Second, want: 5 * time.Second},
+		"later than the pending requeue":     {requeueAfter: 20 * time.Second, retryAfter: 2 * time.Minute, want: 20 * time.Second},
+		"a ready tenant with a drain to end": {retryAfter: 2 * time.Minute, want: 2 * time.Minute},
+		"a ready tenant with nothing to do":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := requeueNoLaterThan(ctrl.Result{RequeueAfter: tc.requeueAfter}, tc.retryAfter)
+			NewWithT(t).Expect(got.RequeueAfter).To(Equal(tc.want))
+		})
+	}
+}
