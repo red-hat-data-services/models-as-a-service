@@ -23,6 +23,8 @@ Environment variables (all optional unless noted):
   - E2E_SKIP_TLS_VERIFY: Set to "true" to skip TLS verification
   - E2E_CURL_CA_CONFIGMAP: ConfigMap containing CA bundle for curl pod TLS (default: "" = OpenShift service CA, then SA ca.crt fallback)
   - E2E_CURL_CA_CONFIGMAP_KEY: Key within the CA ConfigMap (default: service-ca.crt)
+  - E2E_PYTHON_IMAGE: Python image that runs the gzip test provider of the compressed-response quota tests
+    (default: a pinned ubi9/python-312 digest; set it to a mirror on clusters that cannot pull from registry.access.redhat.com)
   - E2E_MODEL_PATH: Path to free model (default: /llm/facebook-opt-125m-simulated)
   - E2E_MODEL_NAME: Model name for API requests (default: facebook/opt-125m)
   - E2E_MODEL_REF: Model ref for CRs (default: facebook-opt-125m-simulated)
@@ -331,6 +333,13 @@ E2E_CURL_IMAGE = os.environ.get("E2E_CURL_IMAGE", "registry.access.redhat.com/ub
 LLM_D_INFERENCE_SIM_IMAGE = (
     "ghcr.io/llm-d/llm-d-inference-sim@"
     "sha256:c3ba435081a4d032676b218ea34eb3a1c54507da0fade2f6297f9c37894fe0d1"
+)
+# Runs the standard-library provider the compressed-response quota test deploys
+# (tests/gzip_usage_provider.py). Pinned to the multi-arch digest of ubi9/python-312.
+E2E_PYTHON_IMAGE = os.environ.get(
+    "E2E_PYTHON_IMAGE",
+    "registry.access.redhat.com/ubi9/python-312@"
+    "sha256:2efa5e6b314025805f2add5ec53922f98872dfa545d5ec330d3e86dd52df63c2",
 )
 E2E_CURL_CA_CONFIGMAP = os.environ.get("E2E_CURL_CA_CONFIGMAP", "")
 E2E_CURL_CA_CONFIGMAP_KEY = os.environ.get("E2E_CURL_CA_CONFIGMAP_KEY", "service-ca.crt")
